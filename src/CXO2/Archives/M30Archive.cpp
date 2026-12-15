@@ -1,6 +1,7 @@
 #include <CXO2/Archives/M30Archive.hpp>
 #include <Genode/IO/BufferedInputStream.hpp>
 #include <Genode/Utilities/StringHelper.hpp>
+#include <cstring>
 
 namespace Cx
 {
@@ -31,6 +32,9 @@ namespace Cx
         if (!header)
             throw Gx::ResourceAccessException(fileName.string(), "The specified name is not found for this archive");
 
+        if (header->GetSize() == 0)
+            return nullptr;
+
         auto data = std::vector<std::byte>(header->GetSize());
         if (!ReadFile(dynamic_cast<FileInfo&>(*header), data.data(), data.size()).has_value())
             return nullptr;
@@ -46,8 +50,10 @@ namespace Cx
             throw Gx::ResourceAccessException(std::to_string(index), "The specified index is out of bounds for this archive");
 
         const auto header = &iterator->second;
-        auto data = std::vector<std::byte>(header->GetSize());
+        if (header->GetSize() == 0)
+            return nullptr;
 
+        auto data = std::vector<std::byte>(header->GetSize());
         if (!ReadFile(*header, data.data(), data.size()).has_value())
             return nullptr;
 
@@ -72,7 +78,7 @@ namespace Cx
 
         for (auto const& [key, header] : m_entries)
         {
-            if (header.GetName() == name)
+            if (header.GetName() == name && header.GetSize() > 0)
                 return std::make_unique<FileInfo>(header);
         }
 
@@ -116,26 +122,45 @@ namespace Cx
         std::vector<std::unique_ptr<Gx::FileInfo>> result;
 
         m_entries.clear();
-        if (!m_fileStream.seek(m_header.SampleOffset).has_value())
+        const auto fileSizeOpt = m_fileStream.getSize();
+        const std::int64_t fileSize = fileSizeOpt.value_or(0);
+
+        if (m_header.SampleOffset >= fileSize || !m_fileStream.seek(m_header.SampleOffset).has_value())
             return result;
 
         for (unsigned int i = 0; i < m_header.SampleCount; i++)
         {
             const auto offset = m_fileStream.tell();
-            if (!offset.has_value())
-                continue;
+            if (!offset.has_value() || offset.value() + static_cast<std::int64_t>(sizeof(M30SampleHeader)) > fileSize)
+                break;
 
             auto sampleHeader = M30SampleHeader();
             if (!ReadStream(&sampleHeader, sizeof(sampleHeader)))
+                break;
+
+            const auto dataPos = m_fileStream.tell();
+            if (!dataPos.has_value() || dataPos.value() + static_cast<std::int64_t>(sampleHeader.Size) > fileSize)
+                break;
+
+            if (!m_fileStream.seek(dataPos.value() + static_cast<std::int64_t>(sampleHeader.Size)).has_value())
+                break;
+
+            if (sampleHeader.Size == 0)
                 continue;
 
-            if (!m_fileStream.seek(m_fileStream.tell().value() + sampleHeader.Size).has_value())
-                continue;
+            // Null-terminated ASCII/CP949 안전 추출 (비ASCII 바이트로 인한 인코딩 예외 방지)
+            std::size_t nameLen = 0;
+            while (nameLen < sizeof(sampleHeader.Name) && sampleHeader.Name[nameLen] != '\0')
+                ++nameLen;
+
+            std::string safeName(sampleHeader.Name, nameLen);
+            while (!safeName.empty() && (safeName.back() == ' ' || safeName.back() == '\r' || safeName.back() == '\n'))
+                safeName.pop_back();
 
             unsigned int reference = sampleHeader.Reference + (sampleHeader.CodecCode == 0 ? 1000 : 0);
             auto entry = FileInfo(
                 *this,
-                Gx::StringHelper::Trim(std::string(sampleHeader.Name, sizeof(sampleHeader.Name))).toAnsiString(),
+                safeName,
                 sampleHeader.Size,
                 reference,
                 offset.value()
@@ -155,6 +180,9 @@ namespace Cx
 
     std::optional<std::size_t> M30Archive::ReadFile(const FileInfo& entry, void* data, std::size_t size) const
     {
+        if (entry.GetSize() == 0 || data == nullptr || size == 0)
+            return 0;
+
         auto sampleHeader = M30SampleHeader();
         if (!m_fileStream.seek(static_cast<std::int64_t>(entry.GetOffset())).has_value())
             return std::nullopt;
@@ -162,31 +190,52 @@ namespace Cx
         if (!ReadStream(&sampleHeader, sizeof(sampleHeader)))
             return std::nullopt;
 
-        auto sampleData = std::vector<std::uint8_t>(sampleHeader.Size);
-        const auto read = m_fileStream.read(&sampleData[0], sampleHeader.Size);
+        if (sampleHeader.Size == 0)
+            return 0;
 
-        if (!read.has_value())
+        auto sampleData = std::vector<std::uint8_t>(sampleHeader.Size);
+        const auto read = m_fileStream.read(sampleData.data(), sampleHeader.Size);
+
+        if (!read.has_value() || read.value() <= 0)
             return read;
 
-        if (size > read)
-            size = read.value();
+        const auto validBytes = static_cast<std::size_t>(read.value());
+        if (size > validBytes)
+            size = validBytes;
 
         DecodeSample(sampleData, m_header.EncodingCode);
-        memcpy(data, &sampleData[0], size);
+        std::memcpy(data, sampleData.data(), size);
 
         return read;
     }
 
-    void M30Archive::DecodeSample(std::vector<std::uint8_t> &data, const int encodingCode)
+    void M30Archive::DecodeSample(std::vector<std::uint8_t>& data, const int encodingCode)
     {
+        if (data.size() < 4)
+            return;
+
+        // 이미 비암호화 평문 오디오(RIFF WAV 또는 OggS)인 경우 복호화 건너뛰기
+        if (std::memcmp(data.data(), "RIFF", 4) == 0 || std::memcmp(data.data(), "OggS", 4) == 0)
+            return;
+
         if (encodingCode == 16) // nami
         {
-            for (unsigned int i = 0; i + 3 < data.size(); i += 4)
+            for (std::size_t i = 0; i + 3 < data.size(); i += 4)
             {
                 data[i + 0] = 'n' ^ data[i + 0];
                 data[i + 1] = 'a' ^ data[i + 1];
                 data[i + 2] = 'm' ^ data[i + 2];
                 data[i + 3] = 'i' ^ data[i + 3];
+            }
+        }
+        else if (encodingCode == 1) // 0412
+        {
+            for (std::size_t i = 0; i + 3 < data.size(); i += 4)
+            {
+                data[i + 0] = '0' ^ data[i + 0];
+                data[i + 1] = '4' ^ data[i + 1];
+                data[i + 2] = '1' ^ data[i + 2];
+                data[i + 3] = '2' ^ data[i + 3];
             }
         }
     }
